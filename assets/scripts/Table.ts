@@ -5,6 +5,7 @@ import { Profile, StoragePort } from './Profile';
 import { rules } from './Rules';
 import { discColors, pickPlayerColors } from './PlayerColors';
 import { TouchAudio } from './TouchAudio';
+import type { ShareCard } from './WeChatShare';
 export type { Ink } from './Arena';
 
 type Page = 'menu'|'play'|'pause'|'rules'|'result'|'settings'|'records';
@@ -31,6 +32,7 @@ export class Table {
   private motion: BoardTransition | null = null;
   private menuTime = 0;
   private seriesWins: [number,number] = [0,0];
+  private seriesStreak = 0;
   private lastRound: readonly [number,number] = [0,0];
   private roundRecorded = false;
   private controls: Control[] = [];
@@ -42,11 +44,25 @@ export class Table {
   private slider: 'musicVolume'|'soundVolume'|null = null;
   private tr = (zh:string,en:string) => this.profile.options.english ? en : zh;
   private sound = (name:string,force?:number,size?:number) => this.audio.cue(name,force,size);
-  constructor(storage?: StoragePort, private requestExit?: () => boolean) {
+  constructor(storage?: StoragePort, private requestExit?: () => boolean, private share?: (card: ShareCard) => void) {
     this.profile = new Profile(storage); this.audio = new TouchAudio(this.profile.options);
     this.arena = new Arena(this.sound, [discColors.blue, discColors.red]);
   }
   get match() { return this.arena.match; }
+  private get winner(): Player | null {
+    const [lower,upper]=this.lastRound;
+    return lower===upper ? null : lower>upper ? 0 : 1;
+  }
+  shareCard(mode: 'auto' | 'score' = 'auto'): ShareCard {
+    const english=this.profile.options.english, winner=this.winner;
+    if (this.page!=='result' || winner===null) return {kind:'menu',english};
+    const colors=this.arena.colors;
+    return {
+      kind:mode==='auto' && this.seriesStreak>=2 ? 'streak' : 'score', english,
+      score:[this.lastRound[winner],this.lastRound[1-winner]],
+      colors:[colors[winner],colors[1-winner]], streak:this.seriesStreak
+    };
+  }
   private go(page: Page) {
     this.cancel(); this.controls = []; this.page = page; this.revision++;
   }
@@ -84,6 +100,7 @@ export class Table {
     if (this.page==='pause') this.slide('leave','menu',this.motion?.gap??pauseGap,this.motion?.wash??1);
     else this.go('menu');
     this.seriesWins=[0,0];
+    this.seriesStreak=0;
   }
   back() {
     if (this.page==='play') { this.pause(); return true; }
@@ -173,7 +190,7 @@ export class Table {
     if (this.page==='play') this.arena.up(point);
     this.revision++;
   }
-  private winningTrack() { const [lower,upper]=this.match.score(); return lower===upper ? 'draw' : lower>upper ? 'blue' : 'red'; }
+  private winningTrack() { return this.winner===null ? 'draw' : this.winner===0 ? 'blue' : 'red'; }
   tick(seconds:number) {
     const dt=bounded(seconds,0,0.1); this.revision++;
     if (this.page==='menu' || this.motion?.kind==='enter') this.menuTime+=dt;
@@ -184,9 +201,11 @@ export class Table {
       this.arena.tick(dt);
       if (this.match.phase==='over') {
         if (!this.roundRecorded) {
+          const previousWinner=this.winner;
           this.lastRound=this.match.score();
-          const [lower,upper]=this.lastRound;
-          if (lower!==upper) this.seriesWins[lower>upper?0:1]++;
+          const winner=this.winner;
+          if (winner!==null) this.seriesWins[winner]++;
+          this.seriesStreak=winner===null ? 0 : winner===previousWinner ? this.seriesStreak+1 : 1;
           this.profile.finish(this.lastRound);
           this.roundRecorded=true;
         }
@@ -217,7 +236,7 @@ export class Table {
     const showPause=this.page==='pause' || kind==='resume' || this.seamGap!==null;
     const showResult=this.page==='result' || kind==='next';
     const [lower,upper]=this.lastRound;
-    const resultColor=lower===upper?'#56989D':this.arena.colors[lower>upper?0:1].disc;
+    const resultColor=this.winner===null?'#56989D':this.arena.colors[this.winner].disc;
     const pauseColor='#EADF66';
     const progress=motion?.progress??1;
     const menuTint=menuColor(this.menuTime);
@@ -231,12 +250,13 @@ export class Table {
         label(512,tr('继续','Continue'),menuLinkSize,fading,width*.30);
         label(512,tr('菜单','Menu'),menuLinkSize,fading,width*.70);
       }
-      const items=[
-        ['start',tr('双人','2 Player'),()=>this.begin()],
+      const items: [string,string,()=>void][]=[
+        ['start',this.share?tr('双人同屏','Local 2P'):tr('双人','2 Player'),()=>this.begin()],
         ['rules',tr('规则','Rules'),()=>{this.scroll=0;this.go('rules');}],
         ['settings',tr('设置','Settings'),()=>this.go('settings')],
         ['records',tr('记录','Records'),()=>this.go('records')]
-      ] as const;
+      ];
+      if (this.share) items.push(['share',tr('分享','Share'),()=>this.share?.(this.shareCard())]);
       const opacity=kind==='enter'?1-progress:
         kind==='leave'?bounded((progress-.4)/.6,0,1):1;
       const color=blendColor(backdrop,colors.paper,opacity);
@@ -251,9 +271,17 @@ export class Table {
         ink.text(width*.072,this.arena.layout.resultRow,String(this.seriesWins[1]),30*scale,colors.paper,true);
         ink.text(width*.928,field.height-this.arena.layout.resultRow,String(this.seriesWins[0]),30*scale,colors.paper);
       }
-      const y=showResult?491:512;
-      link('continue',width*.30,y,tr('继续','Continue'),()=>showResult?this.begin(true):this.resume(),width*.38,110,menuLinkSize,colors.paper);
-      link('menu',width*.70,y,tr('菜单','Menu'),()=>this.leave(),width*.38,110,menuLinkSize,colors.paper);
+      const canShare=showResult && this.share && this.winner!==null;
+      const y=canShare?474:showResult?491:512, height=canShare?78:110;
+      link('continue',width*.30,y,tr('继续','Continue'),()=>showResult?this.begin(true):this.resume(),width*.38,height,menuLinkSize,colors.paper);
+      link('menu',width*.70,y,tr('菜单','Menu'),()=>this.leave(),width*.38,height,menuLinkSize,colors.paper);
+      if (canShare) {
+        const streak=this.seriesStreak>=2;
+        link('shareScore',streak?width*.30:center,554,tr('分享比分','Share score'),
+          ()=>this.share?.(this.shareCard('score')),width*.38,74,32,colors.paper);
+        if (streak) link('shareStreak',width*.70,554,tr(`分享 ${this.seriesStreak} 连胜`,'Share streak'),
+          ()=>this.share?.(this.shareCard()),width*.38,74,32,colors.paper);
+      }
     }
     if (motion || showPause) {
       const gap = this.seamGap ?? motion?.gap ?? pauseGap;

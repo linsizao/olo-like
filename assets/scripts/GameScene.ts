@@ -2,13 +2,15 @@ import { _decorator, Camera, Canvas, Color, Component, EventKeyboard, EventTouch
 import { field, pieceScale, Point } from './Match';
 import { boardViewport, fitBoard } from './BoardLayout';
 import { Ink, Table } from './Table';
+import { WeChatShare } from './WeChatShare';
 
 declare const wx: { exitMiniProgram?(options: { fail(): void }): void } | undefined;
 const { ccclass } = _decorator;
 
 @ccclass('GameScene')
 export class GameScene extends Component implements Ink {
-  private table = new Table(sys.localStorage, () => this.exitGame());
+  private sharing = new WeChatShare();
+  private table = new Table(sys.localStorage, () => this.exitGame(), this.sharing.send);
   private board!: Node;
   private marks: { node: Node; shape?: Graphics; label?: Label; key: string }[] = [];
   private cursor = 0;
@@ -44,6 +46,7 @@ export class GameScene extends Component implements Ink {
     this.node.on(Node.EventType.TOUCH_END, this.release, this);
     this.node.on(Node.EventType.TOUCH_CANCEL, this.cancel, this);
     game.on(Game.EVENT_HIDE, this.hide, this); game.on(Game.EVENT_SHOW, this.show, this);
+    this.sharing.start(() => this.table.shareCard());
     this.table.audio.start();
   }
   private resize() {
@@ -98,6 +101,7 @@ export class GameScene extends Component implements Ink {
     } catch {}
   }
   onDestroy() {
+    this.sharing.dispose();
     input.off(Input.EventType.KEY_DOWN,this.keyDown,this);
     input.off(Input.EventType.KEY_UP,this.keyUp,this);
     this.browser?.removeEventListener('popstate',this.popState);

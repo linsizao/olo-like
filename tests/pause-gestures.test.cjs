@@ -1,22 +1,10 @@
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const path = require('node:path');
+const loadGame = require('./load-game.cjs');
 const test = require('node:test');
-const vm = require('node:vm');
 
 let Table;
 test.before(async () => {
-  // Run the packaged Table with the game's SystemJS loader and no renderer or device.
-  const context = vm.createContext({location:{href:'file:///wechat/game.js'}});
-  context.self = context;
-  const load = file => vm.runInContext(readFileSync(path.join(__dirname,'../wechat',file),'utf8'),context);
-  load('src/system.bundle.js');
-  load('src/chunks/bundle.js');
-  const system = context.System;
-  system.getRegister()[1](() => {},{}).execute();
-  load('assets/main/index.js');
-  system.register('cc',[],publish => ({execute() { publish('cclegacy',{_RF:{push(){},pop(){}}}); }}));
-  ({ Table } = await system.import('chunks:///_virtual/Table.ts'));
+  ({ Table } = await loadGame()('Table'));
 });
 
 const middle = 512, center = 384;
