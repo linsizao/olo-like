@@ -3,6 +3,7 @@
   "creator": {"version":"3.8.6"}, "scripts": {
     "build":"node scripts/build.cjs",
     "test":"node --experimental-strip-types --test tests/*.test.cjs",
-    "test:ai":"node scripts/ai-selfplay.cjs"
+    "test:ai":"node scripts/ai-selfplay.cjs",
+    "test:balance":"node scripts/ai-balance.cjs"
   }
 }

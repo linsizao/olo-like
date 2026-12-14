@@ -129,12 +129,13 @@ test('评分按净变化计算，拒绝无收益回收，最终胜负优先', ()
 test('难度增加搜索量，超时能返回已试打的合法出手，不改动真实棋盘', () => {
   const game = new Match(), layout=fitBoard(1024,50);
   const initial = JSON.stringify(game);
-  for (const [level,min,max] of [['easy',16,16],['normal',62,74],['hard',132,212]]) {
+  // 普通微调一条路线。困难对三条路线分别试 6 次微调、2 次偏差和 6 次反击。
+  for (const [level,trials] of [['easy',12],['normal',20+6],['hard',40+3*(6+2+6)]]) {
     const search = new ShotSearch(game,layout,level,()=>.5);
     search.tick(0);
     assert(search.trials>0 && search.trials<=20);
     for (let i=0;i<250 && !search.result;i++) search.tick(0);
-    assert(search.trials>=min && search.trials<=max,level+' '+search.trials);
+    assert.equal(search.trials,trials,level);
     assert.equal(simulateShot(game,layout,search.result).score()[0],1);
     assert.strictEqual(search.tick(1),search.result);
   }
