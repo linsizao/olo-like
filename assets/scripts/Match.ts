@@ -23,7 +23,10 @@ const contactEpsilon = 1e-7;
 
 export function collide(first: Disc, second: Disc) {
   const diffX = second.x - first.x, diffY = second.y - first.y;
-  const distance = Math.hypot(diffX, diffY), reach = radii[first.size] + radii[second.size];
+  const reach = radii[first.size] + radii[second.size];
+  // 先排除两个坐标轴上明显不相交的圆片，减少试打中的距离计算。
+  if (Math.abs(diffX)>reach+contactEpsilon || Math.abs(diffY)>reach+contactEpsilon) return;
+  const distance = Math.hypot(diffX, diffY);
   if (distance > reach + contactEpsilon) return;
   const normalX = distance ? diffX / distance : 1, normalY = distance ? diffY / distance : 0;
   const invFirst = 1 / masses[first.size], invSecond = 1 / masses[second.size];
@@ -71,7 +74,25 @@ export class Match {
   }
   private settledScore: [number, number] = [0, 0];
   private confirmed = new Set<number>();
+  private silent = false;
+
+  // 深拷贝对局状态。场地尺寸由所有棋盘共享，静音副本不复制或生成音效事件。
+  snapshot(silent = false): Match {
+    const copy = new Match();
+    copy.player = this.player; copy.starter = this.starter; copy.phase = this.phase;
+    copy.chosen = this.chosen; copy.shots = this.shots; copy.carry = this.carry;
+    copy.stock = this.stock.map(queue => queue.map(piece => ({...piece})));
+    copy.discs = this.discs.map(disc => ({...disc}));
+    copy.stats = this.stats.map(stats => ({...stats}));
+    copy.settledScore = [...this.settledScore];
+    copy.confirmed = new Set(this.confirmed);
+    copy.silent = silent;
+    if (!silent) copy.events = this.events.map(event => ({...event,point:{...event.point}}));
+    return copy;
+  }
+
   private emit(cue: Cue, disc: Disc, force = 1) {
+    if (this.silent) return;
     this.events.push({ cue, point: { x: disc.x, y: disc.y }, size: disc.size, player: disc.owner, force, id: disc.id });
   }
   score(): readonly [number, number] { return this.settledScore; }
@@ -234,7 +255,8 @@ export class Match {
     this.carry += Math.min(0.1, Math.max(0, seconds));
     while (this.carry >= step && this.phase === 'moving') {
       this.carry -= step;
-      const inside = new Set(this.discs.filter(scoring).map(disc => disc.id));
+      // 静音试打不需要逐步跟踪入区音效，最终照常计分。
+      const inside = this.silent ? null : new Set(this.discs.filter(scoring).map(disc => disc.id));
       for (const disc of this.discs) {
         disc.x += disc.vx * step; disc.y += disc.vy * step;
       }
@@ -250,7 +272,7 @@ export class Match {
         const factor = speed ? slowed(speed) / speed : 0;
         disc.vx *= factor; disc.vy *= factor;
         this.checkDeparture(disc);
-        if (scoring(disc) && !inside.has(disc.id)) this.emit('enter', disc);
+        if (inside && scoring(disc) && !inside.has(disc.id)) this.emit('enter', disc);
       }
       if (this.discs.every(disc => !disc.vx && !disc.vy)) this.settleTurn();
     }

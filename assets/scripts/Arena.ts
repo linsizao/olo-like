@@ -1,7 +1,7 @@
-import { Disc, field, Impact, Match, pieceScale, Player, Point, radii, scoring, spawn } from './Match';
+import { field, Impact, Match, pieceScale, Player, Point, radii, scoring, spawn } from './Match';
 import { fitBoard, haloPeak } from './BoardLayout';
 import { crackTime, drawShatter, shatterTime } from './Shatter';
-import { LaunchDrag, Shot } from './LaunchDrag';
+import { LaunchGesture, shooterCenter } from './core/LaunchGesture';
 import { discColors, PlayerColors } from './PlayerColors';
 
 export interface Ink {
@@ -20,16 +20,23 @@ export type Sound = (name: string, force?: number, size?: number) => void;
 export const bounded = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 export class Arena {
   match = new Match();
-  private drag: { stroke: LaunchDrag; center: Point } | null = null;
-  private follow: { stroke: LaunchDrag; disc: Disc; origin: Point; heading: Point } | null = null;
+  private drag: LaunchGesture | null = null;
   effects: Flash[] = [];
   clock = 0;
   private arrival = 0;
   layout = fitBoard(field.height,radii[2]);
-  constructor(private sound: Sound, readonly colors: PlayerColors) {}
+  constructor(private sound: Sound, readonly colors: PlayerColors, readonly solo = false) {}
   get scale() { return pieceScale(field.right); }
   get busy() { return this.effects.some(effect => effect.cue !== 'hit'); }
-  cancel() { this.drag = null; this.follow = null; }
+  // 入场和回收动画结束后，真人与 AI 才能换球或拖动。
+  get ready() { return this.match.phase === 'ready' && !this.busy && this.arrival >= flightTime; }
+  cancel() { this.drag = null; }
+  // 换球时复用入场动画和选择音效。
+  choose(index: number) {
+    if (!this.ready || !this.match.choose(index)) return false;
+    this.arrival=0; this.sound('select',1,this.match.selected);
+    return true;
+  }
   private reserves(player: Player) {
     const active = this.match.phase === 'ready' && this.match.player === player;
     return this.match.stock[player].map((piece,index)=>({piece,index})).filter(entry=>!active || entry.index!==this.match.chosen);
@@ -39,65 +46,35 @@ export class Arena {
     return player === 0 ? offset : field.right-offset;
   }
   down(point: Point) {
-    this.follow = null;
+    this.cancel();
     const game = this.match;
-    if (game.phase !== 'ready' || this.busy || this.arrival < flightTime) return false;
+    if (!this.ready) return false;
     const player = game.player, diff = Math.abs(point.y-spawn(player,this.layout.upperRow).y);
     if (diff < 32) {
       let closest = -1, best = Infinity;
       this.reserves(player).forEach(({index},slot) => { const distance = Math.abs(this.rackX(slot,player)-point.x); if (distance < best) { closest = index; best = distance; } });
-      if (best <= 16*this.scale && game.choose(closest)) { this.arrival=0; this.sound('select',1,game.selected); return false; }
+      if (best <= 16*this.scale && this.choose(closest)) return false;
     }
     const origin = this.shooterCenter();
     const hitRadius = radii[game.selected]*Math.min(1.55, 1+haloPeak*this.layout.haloSpread);
     if (Math.hypot(point.x-origin.x,point.y-origin.y) > Math.max(36*this.scale,hitRadius)) return false;
-    const radius = radii[game.selected];
-    const launchLine = player === 0 ? field.bottom+radius : field.top-radius;
-    this.drag = {
-      stroke: new LaunchDrag(point, origin, field.height * 0.27, launchLine),
-      center: origin
-    };
+    // 只在命中待发球时开始手势，试打也使用同一个手势类。
+    this.drag = new LaunchGesture(game,this.layout,point,origin);
     this.sound('select'); return true;
   }
   move(point: Point) {
-    if (this.follow) {
-      const {stroke,disc,origin,heading} = this.follow;
-      const shot = stroke.followThrough(point,heading);
-      if (!shot || !this.match.extendLaunch(disc,origin,shot.velocity,shot.power)) this.follow = null;
-      return false;
-    }
-    if (!this.drag) return false;
-    const { stroke, center } = this.drag;
-    const shot = stroke.move(point);
-    const {player, selected} = this.match;
-    const radius = radii[selected];
-    const safeEdge = this.layout.clearance - (this.layout.upperRow-this.layout.shooterRow);
-    const outer = this.layout.clearance ? Math.max(radius,safeEdge+radius*(1+0.53*this.layout.haloSpread)) : radius;
-    const target = stroke.center(radius, field.right-radius, player === 0 ? radius : outer,
-      player === 0 ? field.height-outer : field.height-radius);
-    this.drag.center = this.match.dragCenter(center, target, selected);
-    return shot ? this.launch(shot,true) : false;
-  }
-  private shooterCenter() {
-    const {player, selected} = this.match;
-    return this.drag?.center ?? this.match.launchCenter(spawn(player,this.layout.shooterRow),selected);
-  }
-  up(point: Point) {
-    const fired = this.move(point) || this.launch(this.drag?.stroke.release() ?? null);
-    this.follow = null;
+    const fired = this.drag?.move(point) ?? false;
+    if (fired) this.sound('launchHaptic');
     return fired;
   }
-  private launch(shot: Shot | null, follow = false) {
-    if (!this.drag) return false;
-    const {center,stroke} = this.drag;
+  private shooterCenter() {
+    return this.drag?.center ?? shooterCenter(this.match,this.layout);
+  }
+  up(point: Point) {
+    const fired = this.drag?.up(point) ?? false;
     this.cancel();
-    if (!shot || !this.match.fire(center, shot.velocity, shot.power)) return false;
-    if (follow && shot.power < 1) {
-      const disc = this.match.discs[this.match.discs.length-1];
-      this.follow = {stroke,disc,origin:{x:disc.x,y:disc.y},heading:shot.velocity};
-    }
-    this.sound('launchHaptic');
-    return true;
+    if (fired) this.sound('launchHaptic');
+    return fired;
   }
   tick(dt: number) {
     this.clock += dt;
@@ -119,7 +96,7 @@ export class Arena {
       if (effect.cue === 'return' && before < 0.43 && effect.age >= 0.43) this.sound('restored',1,effect.size);
     }
     this.effects = this.effects.filter(effect => visible(effect.cue) && effect.age < durations[effect.cue]);
-    if (phase === 'moving' && this.match.phase === 'ready') { this.arrival=0; this.sound('turn'); }
+    if (phase === 'moving' && this.match.phase === 'ready') { this.cancel(); this.arrival=0; this.sound('turn'); }
     else if (this.match.phase === 'ready' && !this.busy) this.arrival=Math.min(flightTime,this.arrival+dt);
   }
   draw(ink: Ink, showShooter = true) {
@@ -134,7 +111,8 @@ export class Arena {
     ink.dot(center+half,field.middle,radius,palette.paper);
     for (const player of [0,1] as Player[]) {
       const upper = player === 1, origin = spawn(player, this.layout.upperRow);
-      ink.text(upper ? 55*scale : field.right-55*scale,origin.y,String(score[player]),54*scale,this.colors[player].disc,upper);
+      // 单人挑战从下方看棋盘，顶部比分也保持正向。
+      ink.text(upper ? 55*scale : field.right-55*scale,origin.y,String(score[player]),54*scale,this.colors[player].disc,upper && !this.solo);
       this.reserves(player).forEach(({piece},slot) => {
         if (this.effects.some(effect => (effect.cue==='return'||effect.cue==='capture') && effect.id===piece.id)) return;
         ink.dot(this.rackX(slot,player),origin.y,[2.1,3.6,5.2][piece.size]*scale,this.colors[player].disc);

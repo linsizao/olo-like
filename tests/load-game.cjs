@@ -3,7 +3,11 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 module.exports = function loadGame(wx) {
-  const context = vm.createContext({ location: { href:'file:///wechat/game.js' }, wx });
+  // 在独立的原生全局对象上加载微信包，避免每个物理步都经过跨上下文代理。
+  const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+  context.location = { href:'file:///wechat/game.js' };
+  context.wx = wx;
+  context.performance = performance;
   context.self = context;
   const load = file => vm.runInContext(readFileSync(path.join(__dirname,'../wechat',file),'utf8'),context);
   load('src/system.bundle.js');

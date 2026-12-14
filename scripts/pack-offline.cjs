@@ -31,7 +31,8 @@ const shim = `(() => {
 })();`;
 const inline = source => '<script>' + source.replace(/<\/script/gi, '<\\/script') + '</script>';
 const { name } = require('../package.json');
-let html = read('index.html').replace(/<title>.*?<\/title>/, `<title>${name} · 本地双人</title>`)
+// 离线入口同时提供单人挑战和同屏对局。
+let html = read('index.html').replace(/<title>.*?<\/title>/, `<title>${name} · 单人挑战与本地双人</title>`)
   .replace(/<link[^>]*href="style\.css"[^>]*>/, () => '<style>' + read('style.css') + 'body{background:#fff}</style>' + inline(shim))
   .replace(/<script src="src\/import-map.json"[^>]*>\s*<\/script>/, () => '<script type="systemjs-importmap">' + read('src/import-map.json').replace(/\.\.\/cocos-js/g, 'cocos-js') + '</script>')
   .replace(/<script src="(src\/[^"]+\.js)"[^>]*>\s*<\/script>/g, (_, name) => inline(read(name)));

@@ -1,14 +1,16 @@
-import { Arena, bounded, Ink, palette } from './Arena';
+import { bounded, Ink, palette } from './Arena';
 import { BoardTransition, blendColor, Movement, pauseGap, splitInk } from './BoardTransition';
 import { field, pieceScale, Player, Point } from './Match';
 import { Profile, StoragePort } from './Profile';
+import { difficulties, Difficulty } from './ai/AIConfig';
+import { GameSession } from './session/GameSession';
 import { rules } from './Rules';
 import { discColors, pickPlayerColors } from './PlayerColors';
 import { TouchAudio } from './TouchAudio';
 import type { ShareCard } from './WeChatShare';
 export type { Ink } from './Arena';
 
-type Page = 'menu'|'play'|'pause'|'rules'|'result'|'settings'|'records';
+type Page = 'menu'|'difficulty'|'play'|'pause'|'rules'|'result'|'settings'|'records';
 type Control = { id:string; x:number; y:number; width:number; height:number; run:()=>void };
 // Board units at a design height of 1024. Either seated player can pull toward themselves.
 const seamHitRadius = 28;
@@ -16,6 +18,8 @@ const seamSlop = 6;
 const pausePullDistance = 42;
 const menuLinkSize = 42;
 const menuRowSpacing = 88;
+const levelColors = [discColors.green,discColors.blue,discColors.red];
+const levelNames = { easy:['简单','Easy'], normal:['普通','Normal'], hard:['困难','Hard'] } as const;
 const menuPalette = [discColors.blue.zone, discColors.green.zone, discColors.yellow.zone, discColors.red.zone];
 function menuColor(time:number) {
   const phase=time/4, index=Math.floor(phase)%menuPalette.length;
@@ -27,7 +31,8 @@ export class Table {
   page: Page = 'menu';
   profile: Profile;
   audio: TouchAudio;
-  arena: Arena;
+  private session: GameSession;
+  private recordLevel?: Difficulty;
   revision = 0;
   private motion: BoardTransition | null = null;
   private menuTime = 0;
@@ -46,7 +51,13 @@ export class Table {
   private sound = (name:string,force?:number,size?:number) => this.audio.cue(name,force,size);
   constructor(storage?: StoragePort, private requestExit?: () => boolean, private share?: (card: ShareCard) => void) {
     this.profile = new Profile(storage); this.audio = new TouchAudio(this.profile.options);
-    this.arena = new Arena(this.sound, [discColors.blue, discColors.red]);
+    this.session = new GameSession(this.sound, [discColors.blue, discColors.red]);
+  }
+  get arena() { return this.session.arena; }
+  get difficulty() { return this.session.difficulty; }
+  private levelName(level: Difficulty) {
+    const [zh,en] = levelNames[level];
+    return this.tr(zh,en);
   }
   get match() { return this.arena.match; }
   private get winner(): Player | null {
@@ -55,7 +66,8 @@ export class Table {
   }
   shareCard(mode: 'auto' | 'score' = 'auto'): ShareCard {
     const english=this.profile.options.english, winner=this.winner;
-    if (this.page!=='result' || winner===null) return {kind:'menu',english};
+    // 同屏分享卡包含双人文案，单人战绩只在本机显示。
+    if (this.difficulty || this.page!=='result' || winner===null) return {kind:'menu',english};
     const colors=this.arena.colors;
     return {
       kind:mode==='auto' && this.seriesStreak>=2 ? 'streak' : 'score', english,
@@ -72,11 +84,12 @@ export class Table {
     this.go(page);
     this.motion=new BoardTransition(kind,gap,wash);
   }
-  private begin(next=false) {
+  // 连局保留座位、难度和颜色，只轮换先手。
+  private begin(next=false, level?: Difficulty) {
     const starter:Player=next?(1-this.match.starter) as Player:0;
     if (!next) this.seriesWins=[0,0];
     const layout = this.arena.layout;
-    this.arena=new Arena(this.sound, next ? this.arena.colors : pickPlayerColors());
+    this.session=new GameSession(this.sound, next ? this.arena.colors : pickPlayerColors(),next ? this.difficulty : level);
     this.arena.layout = layout;
     this.match.player=this.match.starter=starter;
     this.roundRecorded=false;
@@ -122,7 +135,9 @@ export class Table {
       this.motion = new BoardTransition(paused?'pause':'resume',this.seamGap,this.seamGap/pauseGap);
     }
     this.seamGap = null;
-    this.arena.cancel(); this.pressed=''; this.start=null; this.slider=null; this.revision++;
+    // 暂停或取消玩家触摸时，保留 AI 已经执行到一半的手势。
+    if (this.session.humanTurn) this.arena.cancel();
+    this.pressed=''; this.start=null; this.slider=null; this.revision++;
   }
   private hit(point:Point) { return this.controls.find(control=>Math.abs(point.x-control.x)<=control.width/2 && Math.abs(point.y-control.y)<=control.height/2); }
   private startsAtSeam(point: Point) {
@@ -141,7 +156,7 @@ export class Table {
       return;
     }
     if (this.page === 'rules') this.scrollStart=this.scroll;
-    if (this.page === 'play' && !this.startsAtSeam(point)) this.arena.down(point);
+    if (this.page === 'play' && this.session.humanTurn && !this.startsAtSeam(point)) this.arena.down(point);
   }
   private setVolume(point:Point) {
     if (!this.slider) return;
@@ -164,7 +179,7 @@ export class Table {
       }
       const travel = bounded((distance-seamSlop)/field.middle,0,pauseGap);
       this.seamGap = paused ? pauseGap-travel : travel;
-    } else if (this.page==='play') this.arena.move(point);
+    } else if (this.page==='play' && this.session.humanTurn) this.arena.move(point);
     this.revision++;
   }
   up(point:Point) {
@@ -187,7 +202,7 @@ export class Table {
       if (hit?.id===pressed) { this.sound('click'); hit.run(); }
       this.revision++; return;
     }
-    if (this.page==='play') this.arena.up(point);
+    if (this.page==='play' && this.session.humanTurn) this.arena.up(point);
     this.revision++;
   }
   private winningTrack() { return this.winner===null ? 'draw' : this.winner===0 ? 'blue' : 'red'; }
@@ -198,7 +213,8 @@ export class Table {
       this.motion.elapsed+=dt;
       if (this.motion.elapsed>=this.motion.duration) this.motion=null;
     } else if (this.page==='play' && this.seamGap===null) {
-      this.arena.tick(dt);
+      // 棋盘分开或暂停时，搜索、出手动画和物理一起冻结。
+      this.session.tick(dt);
       if (this.match.phase==='over') {
         if (!this.roundRecorded) {
           const previousWinner=this.winner;
@@ -206,7 +222,7 @@ export class Table {
           const winner=this.winner;
           if (winner!==null) this.seriesWins[winner]++;
           this.seriesStreak=winner===null ? 0 : winner===previousWinner ? this.seriesStreak+1 : 1;
-          this.profile.finish(this.lastRound);
+          this.profile.finish(this.lastRound,this.difficulty);
           this.roundRecorded=true;
         }
         if (!this.arena.busy) { this.slide('finish','result',0,0); this.sound(this.winningTrack()); }
@@ -232,7 +248,9 @@ export class Table {
     const home=()=>this.go('menu');
     const motion=this.motion, kind=motion?.kind;
     if (this.page==='play' && !motion && !this.seamGap) { this.arena.draw(ink); return; }
-    const showMenu=this.page==='menu' || kind==='enter';
+    const level=this.difficulty;
+    const showDifficulty=this.page==='difficulty' || (kind==='enter' && !!level);
+    const showMenu=this.page==='menu' || (kind==='enter' && !level);
     const showPause=this.page==='pause' || kind==='resume' || this.seamGap!==null;
     const showResult=this.page==='result' || kind==='next';
     const [lower,upper]=this.lastRound;
@@ -244,36 +262,54 @@ export class Table {
       showMenu?menuTint:showPause?pauseColor:
       showResult?blendColor(pauseColor,resultColor,kind==='finish'?progress:1):colors.paper;
     ink.rect(0,0,width,field.height,backdrop);
-    if (showMenu) {
+    if (showDifficulty) {
+      // 用三种大小的圆片表示难度，圆片和文字都可以点。
+      title(tr('单人挑战','Solo challenge'));
+      difficulties.forEach((difficulty,index)=>{
+        const y=306+index*180, size=[16,33,50][index]*scale;
+        const color=levelColors[index];
+        const radius=this.pressed===difficulty ? size*.9 : size;
+        ink.dot(center,y,radius,color.disc);
+        label(y+size+36,this.levelName(difficulty),34);
+        register(difficulty,center,y+23,width*.7,158,()=>this.begin(false,difficulty));
+      });
+      button('back',913,tr('返回','Back'),home);
+    } else if (showMenu) {
       if (kind==='leave' && progress<.4) {
         const fading=blendColor(colors.paper,backdrop,progress/.4);
         label(512,tr('继续','Continue'),menuLinkSize,fading,width*.30);
         label(512,tr('菜单','Menu'),menuLinkSize,fading,width*.70);
       }
       const items: [string,string,()=>void][]=[
+        ['solo',tr('单人挑战','Solo challenge'),()=>this.go('difficulty')],
         ['start',this.share?tr('双人同屏','Local 2P'):tr('双人','2 Player'),()=>this.begin()],
         ['rules',tr('规则','Rules'),()=>{this.scroll=0;this.go('rules');}],
         ['settings',tr('设置','Settings'),()=>this.go('settings')],
-        ['records',tr('记录','Records'),()=>this.go('records')]
+        ['records',tr('记录','Records'),()=>{this.recordLevel=undefined;this.go('records');}]
       ];
       if (this.share) items.push(['share',tr('分享','Share'),()=>this.share?.(this.shareCard())]);
       const opacity=kind==='enter'?1-progress:
         kind==='leave'?bounded((progress-.4)/.6,0,1):1;
       const color=blendColor(backdrop,colors.paper,opacity);
       items.forEach(([id,value,run],index) => {
-        const y=field.middle+(index-(items.length-1)/2)*menuRowSpacing;
+        const y=field.middle+(index-(items.length-1)/2)*menuRowSpacing-(this.share?0:32);
         link(id,center,y,value,run,width*.60,72,menuLinkSize,color);
       });
     } else if (showPause || showResult) {
       if (showResult) {
-        ink.text(center,296,String(upper),280*scale,colors.paper,true,true);
+        ink.text(center,296,String(upper),280*scale,colors.paper,!level,true);
         ink.text(center,728,String(lower),280*scale,colors.paper,false,true);
-        ink.text(width*.072,this.arena.layout.resultRow,String(this.seriesWins[1]),30*scale,colors.paper,true);
+        ink.text(width*.072,this.arena.layout.resultRow,String(this.seriesWins[1]),30*scale,colors.paper,!level);
         ink.text(width*.928,field.height-this.arena.layout.resultRow,String(this.seriesWins[0]),30*scale,colors.paper);
+        // 单人结算页的双方分数都朝向下方玩家。
+        if (level) {
+          label(this.arena.layout.resultRow,'AI · '+this.levelName(level),32,colors.paper);
+          label(field.height-this.arena.layout.resultRow,tr('你','You'),32,colors.paper);
+        }
       }
-      const canShare=showResult && this.share && this.winner!==null;
+      const canShare=showResult && !level && this.share && this.winner!==null;
       const y=canShare?474:showResult?491:512, height=canShare?78:110;
-      link('continue',width*.30,y,tr('继续','Continue'),()=>showResult?this.begin(true):this.resume(),width*.38,height,menuLinkSize,colors.paper);
+      link('continue',width*.30,y,showResult && level ? tr('再来一局','Rematch') : tr('继续','Continue'),()=>showResult?this.begin(true):this.resume(),width*.38,height,menuLinkSize,colors.paper);
       link('menu',width*.70,y,tr('菜单','Menu'),()=>this.leave(),width*.38,height,menuLinkSize,colors.paper);
       if (canShare) {
         const streak=this.seriesStreak>=2;
@@ -332,12 +368,27 @@ export class Table {
       button('back',945,tr('返回','Back'),home);
     } else if (this.page==='records') {
       title(tr('对局记录','Match records'));
-      const record=this.profile.ledger;
-      label(350,String(record.games),85); label(425,tr('已完成对局','Completed matches'),26,colors.muted);
-      label(527,tr('下方胜   /   平局   /   上方胜','Lower wins   /   Draws   /   Upper wins'),24,colors.muted);
-      label(582,[record.blue,record.draws,record.red].join('       '),45);
-      label(678,tr('累计得分','Lifetime points')+'     '+record.bluePoints+' : '+record.redPoints,28);
-      label(742,tr('最高连胜','Longest streak')+'     '+record.best,28);
+      // 同屏和各档单人战绩分别读取，旧的同屏数据不参与单人统计。
+      const selected=this.recordLevel;
+      const record=selected ? this.profile.solo[selected] : this.profile.ledger;
+      const tabs = [undefined,...difficulties];
+      tabs.forEach((difficulty,index)=>{
+        const x=width*(.17+.22*index);
+        const active=selected===difficulty;
+        const name=difficulty ? this.levelName(difficulty) : tr('双人','Local');
+        link(difficulty??'local',x,266,name,()=>{this.recordLevel=difficulty;},width*.21,75,30,active?colors.ink:colors.muted);
+        if (active) ink.rect(x-32*scale,294,64*scale,4*scale,difficulty?levelColors[index-1].disc:colors.ink);
+      });
+      label(380,String(record.games),85); label(450,tr('已完成对局','Completed matches'),26,colors.muted);
+      const captions=selected ? [tr('胜','Wins'),tr('平','Draws'),tr('负','Losses')] :
+        [tr('下方胜','Lower wins'),tr('平局','Draws'),tr('上方胜','Upper wins')];
+      [record.blue,record.draws,record.red].forEach((value,index)=>{
+        const x=width*(.24+.26*index);
+        label(545,captions[index],25,colors.muted,x);
+        label(600,String(value),45,colors.ink,x);
+      });
+      label(700,tr('累计得分','Lifetime points')+'     '+record.bluePoints+' : '+record.redPoints,28);
+      label(765,tr('最高连胜','Longest streak')+'     '+record.best,28);
       button('back',917,tr('返回主菜单','Main menu'),home);
     }
   }
